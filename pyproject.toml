@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "maxmod-serve"
+version = "0.14.0"
+description = "MaxMod v14 Cross-Platform 3-Tier Progressive INT5/Plane-A MoE Serving Engine (Qwen3.6-35B & Qwen4-55B)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "torch",
+    "transformers",
+    "safetensors",
+    "fastapi",
+    "uvicorn",
+    "pydantic",
+]
+
+[project.scripts]
+maxmod = "maxmod_pkg.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["maxmod_pkg*"]
