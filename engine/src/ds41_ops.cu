@@ -68,7 +68,7 @@ __global__ void k_rmsnorm_f32(const float* __restrict__ x, const float* __restri
         float v = (tid < (blockDim.x >> 5)) ? s_sum[tid] : 0.0f;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
-        if (tid == 0) s_sum[0] = rsqrtf(v / (float) n + eps);
+        if (tid == 0) s_sum[0] = rsqrtf(v / (float) n + fmaxf(eps, 1e-12f));
     }
     __syncthreads();
     float inv = s_sum[0];
@@ -100,7 +100,7 @@ __global__ void k_add_f32(const float* a, const float* b, float* y, int n) {
     if (i < n) y[i] = a[i] + b[i];
 }
 
-__global__ void k_rope_inplace(float* x, int n_heads, int head_dim, int rope_dim, int pos, float base, float scale) {
+__global__ void k_rope_inplace(float* x, int n_heads, int head_dim, int rope_dim, int pos, float base, float scale, int inverse) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int half = rope_dim >> 1;
     if (idx >= n_heads * half) return;
@@ -108,12 +108,169 @@ __global__ void k_rope_inplace(float* x, int n_heads, int head_dim, int rope_dim
     int j = idx % half;
     float freq = powf(base, -2.0f * (float) j / (float) rope_dim) * scale;
     float ang = (float) pos * freq;
-    float cs = cosf(ang), sn = sinf(ang);
+    float cs = cosf(ang);
+    float sn = inverse ? -sinf(ang) : sinf(ang);
+    // DeepSeek-V4.1 uses adjacent interleaved pairs (2*j, 2*j+1) on the trailing rope_dim
     float* p = x + (size_t) h * head_dim + (head_dim - rope_dim);
-    float v0 = p[j];
-    float v1 = p[j + half];
-    p[j]        = v0 * cs - v1 * sn;
-    p[j + half] = v0 * sn + v1 * cs;
+    float v0 = p[2 * j];
+    float v1 = p[2 * j + 1];
+    p[2 * j]     = v0 * cs - v1 * sn;
+    p[2 * j + 1] = v0 * sn + v1 * cs;
+}
+
+// YaRN-corrected frequencies applied on trailing rope_dim (exact match to model.py precompute_freqs_cis)
+__global__ void k_rope_yarn_inplace(float* x, int n_heads, int head_dim, int rope_dim, int pos,
+                                    const float* __restrict__ freqs, int inverse) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int half = rope_dim >> 1;
+    if (idx >= n_heads * half) return;
+    int h = idx / half;
+    int j = idx % half;
+    float ang = (float) pos * freqs[j];
+    float cs = cosf(ang);
+    float sn = inverse ? -sinf(ang) : sinf(ang);
+    float* p = x + (size_t) h * head_dim + (head_dim - rope_dim);
+    float v0 = p[2 * j];
+    float v1 = p[2 * j + 1];
+    p[2 * j]     = v0 * cs - v1 * sn;
+    p[2 * j + 1] = v0 * sn + v1 * cs;
+}
+
+// Sliding-window MLA attention with attention sinks (1 warp per head)
+// q: [n_heads, head_dim], kv_cache: [n_slots, head_dim], out: [n_heads, head_dim]
+__global__ void k_mla_window_attn(const float* __restrict__ q,
+                                  const float* __restrict__ kv_cache,
+                                  const float* __restrict__ sinks,
+                                  float* __restrict__ out,
+                                  int n_heads, int head_dim, int n_slots, float sm_scale) {
+    int h = blockIdx.x;
+    if (h >= n_heads) return;
+    int lane = threadIdx.x;
+    const float* qh = q + (size_t) h * head_dim;
+    float* oh = out + (size_t) h * head_dim;
+
+    // 1. Compute attention scores across all active slots + sink
+    float max_l = sinks ? sinks[h] : -1e30f;
+    extern __shared__ float s_scores[];
+    for (int t = 0; t < n_slots; ++t) {
+        const float* kt = kv_cache + (size_t) t * head_dim;
+        float dot = 0.0f;
+        for (int d = lane; d < head_dim; d += 32) dot += qh[d] * kt[d];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+        if (lane == 0) {
+            float sc = dot * sm_scale;
+            s_scores[t] = sc;
+            if (sc > max_l) max_l = sc;
+        }
+    }
+    __syncthreads();
+    if (lane == 0) {
+        float denom = sinks ? expf(sinks[h] - max_l) : 0.0f;
+        for (int t = 0; t < n_slots; ++t) {
+            float e = expf(s_scores[t] - max_l);
+            s_scores[t] = e;
+            denom += e;
+        }
+        float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+        for (int t = 0; t < n_slots; ++t) s_scores[t] *= inv;
+    }
+    __syncthreads();
+    for (int d = lane; d < head_dim; d += 32) {
+        float acc = 0.0f;
+        for (int t = 0; t < n_slots; ++t) {
+            acc += s_scores[t] * kv_cache[(size_t) t * head_dim + d];
+        }
+        oh[d] = acc;
+    }
+}
+
+__device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m);
+
+// Block-diagonal wo_a projection: o [G, D] x wo_a [G, R, D] (Q5_K) -> out [G, R]
+__global__ void k_q5k_wo_a_group(const uint8_t* __restrict__ W, const float* __restrict__ x,
+                                 float* __restrict__ y, int G, int D, int R) {
+    int idx = blockIdx.x * blockDim.y + threadIdx.y;
+    if (idx >= G * R) return;
+    int g = idx / R;
+    int r = idx % R;
+    int lane = threadIdx.x;
+    int nb = D / 256;
+    const DsQ5_K* rw = (const DsQ5_K*)(W + (size_t)(g * R + r) * (size_t) nb * sizeof(DsQ5_K));
+    const float* xg = x + (size_t) g * D;
+    float sumf = 0.0f;
+    for (int i = lane; i < nb; i += 32) {
+        const DsQ5_K* b = &rw[i];
+        float dall = ds_f16_to_f32(b->d);
+        float dmin = ds_f16_to_f32(b->dmin);
+        const uint8_t* ql = b->qs;
+        const uint8_t* qh = b->qh;
+        const float* xp = xg + i * 256;
+        uint8_t u1 = 1, u2 = 2;
+        int is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc, m;
+            get_scale_min_k4(is + 0, b->scales, sc, m);
+            float d1 = dall * sc, m1 = dmin * m;
+            get_scale_min_k4(is + 1, b->scales, sc, m);
+            float d2 = dall * sc, m2 = dmin * m;
+            #pragma unroll
+            for (int l = 0; l < 32; ++l) {
+                float w0 = d1 * (float)((ql[l] & 0x0F) + ((qh[l] & u1) ? 16 : 0)) - m1;
+                float w1 = d2 * (float)((ql[l] >> 4)   + ((qh[l] & u2) ? 16 : 0)) - m2;
+                sumf += w0 * xp[j + l] + w1 * xp[j + 32 + l];
+            }
+            ql += 32; is += 2; u1 <<= 2; u2 <<= 2;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sumf += __shfl_down_sync(0xffffffffu, sumf, off);
+    if (lane == 0) y[idx] = sumf;
+}
+
+// Hyper-Connection collapse: y[d] = sum_h pre[h] * x[h*D + d]
+__global__ void k_hc_pre(const float* __restrict__ x, const float* __restrict__ pre,
+                         float* __restrict__ y, int H, int D) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    float s = 0.0f;
+    for (int h = 0; h < H; ++h) s += pre[h] * x[(size_t) h * D + d];
+    y[d] = s;
+}
+
+// Hyper-Connection expand: y[h*D + d] = post[h] * x[d] + sum_c comb[h*H + c] * res[c*D + d]
+__global__ void k_hc_post(const float* __restrict__ x, const float* __restrict__ res,
+                          const float* __restrict__ post, const float* __restrict__ comb,
+                          float* __restrict__ y, int H, int D) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    float xd = x[d];
+    for (int h = 0; h < H; ++h) {
+        float s = post[h] * xd;
+        for (int c = 0; c < H; ++c) s += comb[h * H + c] * res[(size_t) c * D + d];
+        y[(size_t) h * D + d] = s;
+    }
+}
+
+// IQ4_NL row dequantize (Engram 256-dim lookup)
+__global__ void k_iq4_nl_dequant(const uint8_t* __restrict__ src, float* __restrict__ dst, int n) {
+    int blk = blockIdx.x;
+    int off = blk * 32;
+    if (off >= n) return;
+    const DsIQ4_NL* b = (const DsIQ4_NL*)(src + (size_t) blk * sizeof(DsIQ4_NL));
+    float d = ds_f16_to_f32(b->d);
+    int i = threadIdx.x;
+    if (i < 16) {
+        uint8_t byte = b->qs[i];
+        dst[off + i]      = d * (float) c_iq4nl_lut[byte & 0x0F];
+        dst[off + i + 16] = d * (float) c_iq4nl_lut[(byte >> 4) & 0x0F];
+    }
+}
+
+// Weighted accumulate: dst[i] += w * src[i]
+__global__ void k_axpy_f32(float* dst, const float* src, float w, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += w * src[i];
 }
 
 // ---------------------------------------------------------------------------
@@ -259,16 +416,21 @@ __global__ void k_quantize_q8k(const float* __restrict__ x, DsQ8_K* __restrict__
 // ---------------------------------------------------------------------------
 __global__ void k_hc_sinkhorn(float* mat, int n, int iters, float eps) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    // Softmax rows / exp-positive init + Sinkhorn-Knopp normalization
-    for (int i = 0; i < n * n; ++i) mat[i] = expf(mat[i]);
+    // Numerically stable softmax/exp init (subtract max per row) + Sinkhorn-Knopp normalization
+    for (int r = 0; r < n; ++r) {
+        float mx = mat[r * n];
+        for (int c = 1; c < n; ++c) if (mat[r * n + c] > mx) mx = mat[r * n + c];
+        for (int c = 0; c < n; ++c) mat[r * n + c] = expf(fminf(fmaxf(mat[r * n + c] - mx, -50.0f), 50.0f));
+    }
+    float e = fmaxf(eps, 1e-12f);
     for (int it = 0; it < iters; ++it) {
         for (int r = 0; r < n; ++r) {
-            float s = eps;
+            float s = e;
             for (int c = 0; c < n; ++c) s += mat[r * n + c];
             for (int c = 0; c < n; ++c) mat[r * n + c] /= s;
         }
         for (int c = 0; c < n; ++c) {
-            float s = eps;
+            float s = e;
             for (int r = 0; r < n; ++r) s += mat[r * n + c];
             for (int r = 0; r < n; ++r) mat[r * n + c] /= s;
         }
@@ -290,9 +452,41 @@ void ds41_add_f32(const float* a, const float* b, float* y, int n, cudaStream_t 
     k_add_f32<<<(n + 255) / 256, 256, 0, st>>>(a, b, y, n);
 }
 
-void ds41_rope_inplace(float* x, int n_heads, int head_dim, int rope_dim, int pos, float base, float scale, cudaStream_t st) {
+void ds41_rope_inplace(float* x, int n_heads, int head_dim, int rope_dim, int pos, float base, float scale, int inverse, cudaStream_t st) {
     int total = n_heads * (rope_dim >> 1);
-    k_rope_inplace<<<(total + 127) / 128, 128, 0, st>>>(x, n_heads, head_dim, rope_dim, pos, base, scale);
+    k_rope_inplace<<<(total + 127) / 128, 128, 0, st>>>(x, n_heads, head_dim, rope_dim, pos, base, scale, inverse);
+}
+
+void ds41_rope_yarn_inplace(float* x, int n_heads, int head_dim, int rope_dim, int pos, const float* d_freqs, int inverse, cudaStream_t st) {
+    int total = n_heads * (rope_dim >> 1);
+    k_rope_yarn_inplace<<<(total + 127) / 128, 128, 0, st>>>(x, n_heads, head_dim, rope_dim, pos, d_freqs, inverse);
+}
+
+void ds41_mla_window_attn(const float* q, const float* kv_cache, const float* sinks, float* out,
+                          int n_heads, int head_dim, int n_slots, float sm_scale, cudaStream_t st) {
+    k_mla_window_attn<<<n_heads, 32, (size_t) n_slots * sizeof(float), st>>>(q, kv_cache, sinks, out, n_heads, head_dim, n_slots, sm_scale);
+}
+
+void ds41_wo_a_group(const void* W, const float* x, float* y, int G, int D, int R, cudaStream_t st) {
+    dim3 block(32, 4);
+    dim3 grid((G * R + 3) / 4);
+    k_q5k_wo_a_group<<<grid, block, 0, st>>>((const uint8_t*) W, x, y, G, D, R);
+}
+
+void ds41_hc_pre(const float* x, const float* pre, float* y, int H, int D, cudaStream_t st) {
+    k_hc_pre<<<(D + 255) / 256, 256, 0, st>>>(x, pre, y, H, D);
+}
+
+void ds41_hc_post(const float* x, const float* res, const float* post, const float* comb, float* y, int H, int D, cudaStream_t st) {
+    k_hc_post<<<(D + 255) / 256, 256, 0, st>>>(x, res, post, comb, y, H, D);
+}
+
+void ds41_iq4_nl_dequant(const void* src, float* dst, int n, cudaStream_t st) {
+    k_iq4_nl_dequant<<<n / 32, 16, 0, st>>>((const uint8_t*) src, dst, n);
+}
+
+void ds41_axpy_f32(float* dst, const float* src, float w, int n, cudaStream_t st) {
+    k_axpy_f32<<<(n + 255) / 256, 256, 0, st>>>(dst, src, w, n);
 }
 
 void ds41_matvec(uint32_t qtype, const void* W, const float* x, float* y, int ne0, int ne1, cudaStream_t st) {
