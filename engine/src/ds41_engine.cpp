@@ -384,6 +384,82 @@ int main(int argc, char** argv) {
     std::vector<uint8_t*> h_exp_scr(TOPK, nullptr);
     for (int s = 0; s < TOPK; ++s) (void) posix_memalign((void**)&h_exp_scr[s], 4096, 4 * 1024 * 1024);
 
+    // Persistent 6-worker parallel O_DIRECT fetch + immediate GPU submit pool (zero spawn overhead!)
+    struct MoEJob {
+        const TensorInfo* t;
+        int ea_id;
+        int slot;
+        const void* x_q8k;
+        float* y_out;
+        int* out_ci;
+        bool ok;
+    };
+    MoEJob moe_jobs[TOPK];
+    pthread_mutex_t pool_mtx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t  pool_cv  = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t  pool_done_cv = PTHREAD_COND_INITIALIZER;
+    int pool_gen = 0, pool_rem = 0;
+    bool pool_stop = false;
+    struct WorkerCtx {
+        int tid;
+        ExpertCache* cache;
+        const GgufModelLoader* loader;
+        uint8_t* scr;
+        MoEJob* jobs;
+        pthread_mutex_t* mtx;
+        pthread_cond_t* cv;
+        pthread_cond_t* done_cv;
+        int* gen;
+        int* rem;
+        bool* stop;
+    };
+    auto worker_fn = [](void* arg) -> void* {
+        WorkerCtx* wc = (WorkerCtx*) arg;
+        int my_gen = 0;
+        for (;;) {
+            pthread_mutex_lock(wc->mtx);
+            while (!(*wc->stop) && *wc->gen == my_gen) pthread_cond_wait(wc->cv, wc->mtx);
+            if (*wc->stop) { pthread_mutex_unlock(wc->mtx); break; }
+            my_gen = *wc->gen;
+            pthread_mutex_unlock(wc->mtx);
+
+            MoEJob& j = wc->jobs[wc->tid];
+            const uint8_t* ptr = wc->cache->fetch(*wc->loader, *j.t, j.ea_id, wc->scr, 4*1024*1024, j.out_ci);
+            if (ptr) {
+                int ne00 = (int) j.t->dims[0];
+                int ne01 = (int) j.t->dims[1];
+                const void* xp[1] = { j.x_q8k };
+                float* yp[1] = { j.y_out };
+                j.ok = (maxmod_ds41_gpu_moe_submit_batch(
+                    j.slot, (int) j.t->type, ne00, ne01, (size_t) j.t->nb02 / (size_t) ne01,
+                    (size_t) j.t->nb02, 1, ptr, xp, yp,
+                    ((*j.out_ci >= 0) && wc->cache->registered) ? 1 : 0, 0) != 0);
+            } else {
+                j.ok = false;
+            }
+
+            pthread_mutex_lock(wc->mtx);
+            if (--(*wc->rem) == 0) pthread_cond_signal(wc->done_cv);
+            pthread_mutex_unlock(wc->mtx);
+        }
+        return nullptr;
+    };
+    pthread_t pool_th[TOPK];
+    WorkerCtx wctx[TOPK];
+    for (int s = 0; s < TOPK; ++s) {
+        wctx[s] = {s, &cache, &loader, h_exp_scr[s], moe_jobs, &pool_mtx, &pool_cv, &pool_done_cv, &pool_gen, &pool_rem, &pool_stop};
+        pthread_create(&pool_th[s], nullptr, worker_fn, &wctx[s]);
+    }
+    auto run_moe_parallel = [&]() {
+        pthread_mutex_lock(&pool_mtx);
+        pool_rem = TOPK;
+        pool_gen++;
+        pthread_cond_broadcast(&pool_cv);
+        while (pool_rem > 0) pthread_cond_wait(&pool_done_cv, &pool_mtx);
+        pthread_mutex_unlock(&pool_mtx);
+        maxmod_ds41_gpu_moe_finish(TOPK);
+    };
+
     // Helper: compute HC pre/post/comb from d_hc (exact model.py rsqrt normalization!)
     std::vector<float> h_hc_tmp(HCD);
     auto compute_hc_mix = [&](const LayerWeights& L, bool is_attn) {
@@ -491,39 +567,37 @@ int main(int argc, char** argv) {
             if (cfg.expert_w_norm) for (int s = 0; s < TOPK; ++s) ea_w[s] = (ea_w[s] / (wsum + 1e-20f)) * cfg.expert_w_scale;
             else                   for (int s = 0; s < TOPK; ++s) ea_w[s] *= cfg.expert_w_scale;
 
-            // Stream & execute all 6 routed experts via zero-copy DMA + verified dp4a kernels
+            // Stream & execute all 6 routed experts in PARALLEL across both NVMe SSDs + async GPU submit!
             float exp_clamp = (l < (int) cfg.swiglu_clamp_exp.size()) ? cfg.swiglu_clamp_exp[l] : 10.0f;
             int cis_g[TOPK], cis_u[TOPK], cis_d[TOPK];
             for (int s = 0; s < TOPK; ++s) {
-                const uint8_t* gp = cache.fetch(loader, *L.exp_gate, ea_ids[s], h_exp_scr[s], 4*1024*1024, &cis_g[s]);
-                const void* xp[1] = { h_q8k_x.data() }; float* yp[1] = { h_g[s].data() };
-                maxmod_ds41_gpu_moe_submit_batch(s, (int) L.exp_gate->type, D, FF, (size_t) L.exp_gate->nb02 / FF,
-                                                 (size_t) L.exp_gate->nb02, 1, gp, xp, yp, (cis_g[s] >= 0 && cache.registered) ? 1 : 0, 0);
+                moe_jobs[s] = {L.exp_gate, ea_ids[s], s, h_q8k_x.data(), h_g[s].data(), &cis_g[s], false};
             }
-            maxmod_ds41_gpu_moe_finish(TOPK);
+            run_moe_parallel();
             for (int s = 0; s < TOPK; ++s) {
                 cache.unpin(cis_g[s]);
-                const uint8_t* up = cache.fetch(loader, *L.exp_up, ea_ids[s], h_exp_scr[s], 4*1024*1024, &cis_u[s]);
-                const void* xp[1] = { h_q8k_x.data() }; float* yp[1] = { h_u[s].data() };
-                maxmod_ds41_gpu_moe_submit_batch(s, (int) L.exp_up->type, D, FF, (size_t) L.exp_up->nb02 / FF,
-                                                 (size_t) L.exp_up->nb02, 1, up, xp, yp, (cis_u[s] >= 0 && cache.registered) ? 1 : 0, 0);
+                moe_jobs[s] = {L.exp_up, ea_ids[s], s, h_q8k_x.data(), h_u[s].data(), &cis_u[s], false};
             }
-            maxmod_ds41_gpu_moe_finish(TOPK);
+            run_moe_parallel();
 
-            cudaMemcpyAsync(d_moe_sum, d_sh_o, D * sizeof(float), cudaMemcpyDeviceToDevice, st);
+            // Batch SwiGLU + Q8_K quant for all 6 experts, then parallel down-projection!
+            std::vector<std::vector<uint8_t>> h_q8k_mids(TOPK, std::vector<uint8_t>((FF / 256) * 292));
             for (int s = 0; s < TOPK; ++s) {
                 cache.unpin(cis_u[s]);
                 cudaMemcpyAsync(d_sh_g, h_g[s].data(), FF * sizeof(float), cudaMemcpyHostToDevice, st);
                 cudaMemcpyAsync(d_sh_u, h_u[s].data(), FF * sizeof(float), cudaMemcpyHostToDevice, st);
                 ds41_silu_clamp_mul(d_sh_g, d_sh_u, d_sh_g, FF, exp_clamp, st);
                 ds41_quantize_q8k(d_sh_g, d_q8k_mid, FF, st);
-                cudaMemcpyAsync(h_q8k_mid.data(), d_q8k_mid, h_q8k_mid.size(), cudaMemcpyDeviceToHost, st);
-                cudaStreamSynchronize(st);
-                const uint8_t* dp = cache.fetch(loader, *L.exp_down, ea_ids[s], h_exp_scr[s], 4*1024*1024, &cis_d[s]);
-                const void* xp[1] = { h_q8k_mid.data() }; float* yp[1] = { h_dn[s].data() };
-                maxmod_ds41_gpu_moe_submit_batch(s, (int) L.exp_down->type, FF, D, (size_t) L.exp_down->nb02 / D,
-                                                 (size_t) L.exp_down->nb02, 1, dp, xp, yp, (cis_d[s] >= 0 && cache.registered) ? 1 : 0, 0);
-                maxmod_ds41_gpu_moe_finish(TOPK);
+                cudaMemcpyAsync(h_q8k_mids[s].data(), d_q8k_mid, h_q8k_mids[s].size(), cudaMemcpyDeviceToHost, st);
+            }
+            cudaStreamSynchronize(st);
+            for (int s = 0; s < TOPK; ++s) {
+                moe_jobs[s] = {L.exp_down, ea_ids[s], s, h_q8k_mids[s].data(), h_dn[s].data(), &cis_d[s], false};
+            }
+            run_moe_parallel();
+
+            cudaMemcpyAsync(d_moe_sum, d_sh_o, D * sizeof(float), cudaMemcpyDeviceToDevice, st);
+            for (int s = 0; s < TOPK; ++s) {
                 cache.unpin(cis_d[s]);
                 cudaMemcpyAsync(d_sh_o, h_dn[s].data(), D * sizeof(float), cudaMemcpyHostToDevice, st);
                 ds41_axpy_f32(d_moe_sum, d_sh_o, ea_w[s], D, st);
@@ -549,5 +623,10 @@ int main(int argc, char** argv) {
 
     double tot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
     printf("[maxmod-ds41] DONE: %d tokens in %.2fs (%.2f tok/s, ZERO llama.cpp!)\n", n_gen, tot_s, n_gen / (tot_s + 1e-9));
+    pthread_mutex_lock(&pool_mtx);
+    pool_stop = true;
+    pthread_cond_broadcast(&pool_cv);
+    pthread_mutex_unlock(&pool_mtx);
+    for (int s = 0; s < TOPK; ++s) pthread_join(pool_th[s], nullptr);
     return 0;
 }
