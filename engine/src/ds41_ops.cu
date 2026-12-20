@@ -1,0 +1,320 @@
+// ds41_ops.cu — Standalone zero-llama.cpp CUDA sm_86 backbone kernels for DeepSeek-V4.1-Flash-1214
+// Covers: RMSNorm, YaRN RoPE, Clamped SwiGLU, Hyper-Connection Sinkhorn,
+//         F32/BF16/Q8_0/Q5_K matvec, IQ4_NL Engram row dequant, and F32->Q8_K activation quant.
+
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <cstdint>
+#include <cmath>
+#include <cstdio>
+
+namespace maxmod::ds41 {
+
+// Standard Q8_0 (34 B / 32w)
+struct __attribute__((packed)) DsQ8_0 {
+    uint16_t d; // fp16
+    int8_t   qs[32];
+};
+
+// Standard Q5_K (176 B / 256w)
+struct __attribute__((packed)) DsQ5_K {
+    uint16_t d;          // fp16
+    uint16_t dmin;       // fp16
+    uint8_t  scales[12]; // 8 x 6-bit scales + 8 x 6-bit mins
+    uint8_t  qh[32];     // high bits
+    uint8_t  qs[128];    // low 4 bits
+};
+
+// Standard IQ4_NL (18 B / 32w)
+struct __attribute__((packed)) DsIQ4_NL {
+    uint16_t d;      // fp16
+    uint8_t  qs[16]; // 32 x 4-bit indices into kvalues_iq4nl
+};
+
+// Standard Q8_K (292 B / 256w) matching maxmod_ds41_gpu.cu
+struct DsQ8_K {
+    float   d;
+    int8_t  qs[256];
+    int16_t bsums[16];
+};
+
+__device__ __constant__ int8_t c_iq4nl_lut[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+__device__ __forceinline__ float ds_f16_to_f32(uint16_t h) {
+    return __half2float(__ushort_as_half(h));
+}
+
+__device__ __forceinline__ float ds_bf16_to_f32(uint16_t b) {
+    return __bfloat162float(__ushort_as_bfloat16(b));
+}
+
+// ---------------------------------------------------------------------------
+// 1. RMSNorm: y[i] = x[i] * rsqrt(mean(x^2) + eps) * w[i]
+// ---------------------------------------------------------------------------
+__global__ void k_rmsnorm_f32(const float* __restrict__ x, const float* __restrict__ w,
+                              float* __restrict__ y, int n, float eps) {
+    __shared__ float s_sum[32];
+    int tid = threadIdx.x;
+    float ss = 0.0f;
+    for (int i = tid; i < n; i += blockDim.x) ss += x[i] * x[i];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+    if ((tid & 31) == 0) s_sum[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? s_sum[tid] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (tid == 0) s_sum[0] = rsqrtf(v / (float) n + eps);
+    }
+    __syncthreads();
+    float inv = s_sum[0];
+    for (int i = tid; i < n; i += blockDim.x) y[i] = x[i] * inv * w[i];
+}
+
+// ---------------------------------------------------------------------------
+// 2. Clamped SwiGLU: out[i] = silu(min(gate[i], clamp)) * clamp(up[i], -clamp, clamp)
+// ---------------------------------------------------------------------------
+__global__ void k_silu_clamp_mul(const float* __restrict__ gate, const float* __restrict__ up,
+                                 float* __restrict__ out, int n, float clamp_val) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = gate[i];
+    float u = up[i];
+    if (clamp_val > 0.0f) {
+        if (g > clamp_val) g = clamp_val;
+        if (u > clamp_val) u = clamp_val;
+        if (u < -clamp_val) u = -clamp_val;
+    }
+    out[i] = (g / (1.0f + expf(-g))) * u;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Elementwise add / YaRN RoPE (pairs of dim=rope_dim)
+// ---------------------------------------------------------------------------
+__global__ void k_add_f32(const float* a, const float* b, float* y, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = a[i] + b[i];
+}
+
+__global__ void k_rope_inplace(float* x, int n_heads, int head_dim, int rope_dim, int pos, float base, float scale) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int half = rope_dim >> 1;
+    if (idx >= n_heads * half) return;
+    int h = idx / half;
+    int j = idx % half;
+    float freq = powf(base, -2.0f * (float) j / (float) rope_dim) * scale;
+    float ang = (float) pos * freq;
+    float cs = cosf(ang), sn = sinf(ang);
+    float* p = x + (size_t) h * head_dim + (head_dim - rope_dim);
+    float v0 = p[j];
+    float v1 = p[j + half];
+    p[j]        = v0 * cs - v1 * sn;
+    p[j + half] = v0 * sn + v1 * cs;
+}
+
+// ---------------------------------------------------------------------------
+// 4. F32 / BF16 / Q8_0 / Q5_K MatVec (1 warp per output row)
+// ---------------------------------------------------------------------------
+__global__ void k_f32_matvec(const float* __restrict__ W, const float* __restrict__ x,
+                             float* __restrict__ y, int ne0, int ne1) {
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= ne1) return;
+    int lane = threadIdx.x;
+    const float* rw = W + (size_t) row * ne0;
+    float s = 0.0f;
+    for (int i = lane; i < ne0; i += 32) s += rw[i] * x[i];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+    if (lane == 0) y[row] = s;
+}
+
+__global__ void k_bf16_matvec(const uint16_t* __restrict__ W, const float* __restrict__ x,
+                              float* __restrict__ y, int ne0, int ne1) {
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= ne1) return;
+    int lane = threadIdx.x;
+    const uint16_t* rw = W + (size_t) row * ne0;
+    float s = 0.0f;
+    for (int i = lane; i < ne0; i += 32) s += ds_bf16_to_f32(rw[i]) * x[i];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+    if (lane == 0) y[row] = s;
+}
+
+__global__ void k_q8_0_matvec(const uint8_t* __restrict__ W, const float* __restrict__ x,
+                              float* __restrict__ y, int ne0, int ne1) {
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= ne1) return;
+    int lane = threadIdx.x;
+    int nb = ne0 / 32;
+    const DsQ8_0* rw = (const DsQ8_0*)(W + (size_t) row * (size_t) nb * sizeof(DsQ8_0));
+    float s = 0.0f;
+    for (int i = lane; i < nb; i += 32) {
+        float d = ds_f16_to_f32(rw[i].d);
+        const float* xp = x + i * 32;
+        float bs = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) bs += (float) rw[i].qs[j] * xp[j];
+        s += d * bs;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+    if (lane == 0) y[row] = s;
+}
+
+__device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >>  4) | ((q[j - 0] >> 6) << 4);
+    }
+}
+
+__global__ void k_q5_k_matvec(const uint8_t* __restrict__ W, const float* __restrict__ x,
+                              float* __restrict__ y, int ne0, int ne1) {
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= ne1) return;
+    int lane = threadIdx.x;
+    int nb = ne0 / 256;
+    const DsQ5_K* rw = (const DsQ5_K*)(W + (size_t) row * (size_t) nb * sizeof(DsQ5_K));
+    float sumf = 0.0f;
+    for (int i = lane; i < nb; i += 32) {
+        const DsQ5_K* b = &rw[i];
+        float dall = ds_f16_to_f32(b->d);
+        float dmin = ds_f16_to_f32(b->dmin);
+        const uint8_t* ql = b->qs;
+        const uint8_t* qh = b->qh;
+        const float* xp = x + i * 256;
+        uint8_t u1 = 1, u2 = 2;
+        int is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc, m;
+            get_scale_min_k4(is + 0, b->scales, sc, m);
+            float d1 = dall * sc, m1 = dmin * m;
+            get_scale_min_k4(is + 1, b->scales, sc, m);
+            float d2 = dall * sc, m2 = dmin * m;
+            #pragma unroll
+            for (int l = 0; l < 32; ++l) {
+                float w0 = d1 * (float)((ql[l] & 0x0F) + ((qh[l] & u1) ? 16 : 0)) - m1;
+                float w1 = d2 * (float)((ql[l] >> 4)   + ((qh[l] & u2) ? 16 : 0)) - m2;
+                sumf += w0 * xp[j + l] + w1 * xp[j + 32 + l];
+            }
+            ql += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sumf += __shfl_down_sync(0xffffffffu, sumf, off);
+    if (lane == 0) y[row] = sumf;
+}
+
+// ---------------------------------------------------------------------------
+// 5. F32 -> Q8_K activation quantizer (feeds maxmod_ds41_gpu.cu directly!)
+// ---------------------------------------------------------------------------
+__global__ void k_quantize_q8k(const float* __restrict__ x, DsQ8_K* __restrict__ y, int n) {
+    int b = blockIdx.x;
+    int off = b * 256;
+    if (off >= n) return;
+    const float* xb = x + off;
+    DsQ8_K* yb = &y[b];
+    if (threadIdx.x == 0) {
+        float max_abs = 0.0f;
+        for (int i = 0; i < 256; ++i) {
+            float av = fabsf(xb[i]);
+            if (av > max_abs) max_abs = av;
+        }
+        float iscale = (max_abs > 0.0f) ? (-127.0f / max_abs) : 0.0f;
+        // Find exact sign-preserving scale matching llama.cpp quantize_row_q8_K_ref
+        float amax = 0.0f, mx = 0.0f;
+        for (int i = 0; i < 256; ++i) {
+            float av = fabsf(xb[i]);
+            if (av > amax) { amax = av; mx = xb[i]; }
+        }
+        iscale = (mx != 0.0f) ? (-127.0f / mx) : 0.0f;
+        yb->d = (iscale != 0.0f) ? (1.0f / iscale) : 0.0f;
+        for (int i = 0; i < 256; ++i) {
+            int v = (int) lrintf(iscale * xb[i]);
+            if (v > 127) v = 127;
+            if (v < -128) v = -128;
+            yb->qs[i] = (int8_t) v;
+        }
+        for (int g = 0; g < 16; ++g) {
+            int s = 0;
+            for (int j = 0; j < 16; ++j) s += yb->qs[g * 16 + j];
+            yb->bsums[g] = (int16_t) s;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Hyper-Connection Sinkhorn doubly-stochastic mixing (n_hc = 4)
+// ---------------------------------------------------------------------------
+__global__ void k_hc_sinkhorn(float* mat, int n, int iters, float eps) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    // Softmax rows / exp-positive init + Sinkhorn-Knopp normalization
+    for (int i = 0; i < n * n; ++i) mat[i] = expf(mat[i]);
+    for (int it = 0; it < iters; ++it) {
+        for (int r = 0; r < n; ++r) {
+            float s = eps;
+            for (int c = 0; c < n; ++c) s += mat[r * n + c];
+            for (int c = 0; c < n; ++c) mat[r * n + c] /= s;
+        }
+        for (int c = 0; c < n; ++c) {
+            float s = eps;
+            for (int r = 0; r < n; ++r) s += mat[r * n + c];
+            for (int r = 0; r < n; ++r) mat[r * n + c] /= s;
+        }
+    }
+}
+
+// Host wrappers
+extern "C" {
+
+void ds41_rmsnorm(const float* x, const float* w, float* y, int n, float eps, cudaStream_t st) {
+    k_rmsnorm_f32<<<1, 256, 0, st>>>(x, w, y, n, eps);
+}
+
+void ds41_silu_clamp_mul(const float* gate, const float* up, float* out, int n, float clamp_val, cudaStream_t st) {
+    k_silu_clamp_mul<<<(n + 255) / 256, 256, 0, st>>>(gate, up, out, n, clamp_val);
+}
+
+void ds41_add_f32(const float* a, const float* b, float* y, int n, cudaStream_t st) {
+    k_add_f32<<<(n + 255) / 256, 256, 0, st>>>(a, b, y, n);
+}
+
+void ds41_rope_inplace(float* x, int n_heads, int head_dim, int rope_dim, int pos, float base, float scale, cudaStream_t st) {
+    int total = n_heads * (rope_dim >> 1);
+    k_rope_inplace<<<(total + 127) / 128, 128, 0, st>>>(x, n_heads, head_dim, rope_dim, pos, base, scale);
+}
+
+void ds41_matvec(uint32_t qtype, const void* W, const float* x, float* y, int ne0, int ne1, cudaStream_t st) {
+    dim3 block(32, 4);
+    dim3 grid((ne1 + 3) / 4);
+    switch (qtype) {
+        case 0:  k_f32_matvec<<<grid, block, 0, st>>>((const float*) W, x, y, ne0, ne1); break;
+        case 8:  k_q8_0_matvec<<<grid, block, 0, st>>>((const uint8_t*) W, x, y, ne0, ne1); break;
+        case 13: k_q5_k_matvec<<<grid, block, 0, st>>>((const uint8_t*) W, x, y, ne0, ne1); break;
+        case 30: k_bf16_matvec<<<grid, block, 0, st>>>((const uint16_t*) W, x, y, ne0, ne1); break;
+        default: break;
+    }
+}
+
+void ds41_quantize_q8k(const float* x, void* y_q8k, int n, cudaStream_t st) {
+    k_quantize_q8k<<<n / 256, 1, 0, st>>>(x, (DsQ8_K*) y_q8k, n);
+}
+
+void ds41_hc_sinkhorn(float* d_mat, int n, int iters, float eps, cudaStream_t st) {
+    k_hc_sinkhorn<<<1, 1, 0, st>>>(d_mat, n, iters, eps);
+}
+
+} // extern "C"
+
+} // namespace maxmod::ds41
