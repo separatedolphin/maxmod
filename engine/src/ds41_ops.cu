@@ -273,6 +273,58 @@ __global__ void k_axpy_f32(float* dst, const float* src, float w, int n) {
     if (i < n) dst[i] += w * src[i];
 }
 
+// Engram gated residual add: exact DeepSeek-V4.1 model.py Engram.forward
+// d_hc: [H, D], d_kv: [H*D + D] (first H*D = key, last D = value), d_gate_w: [H, D]
+__global__ void k_engram_gate_add(float* __restrict__ d_hc, const float* __restrict__ d_kv,
+                                  const float* __restrict__ d_gate_w, int H, int D, float eps) {
+    int h = blockIdx.x;
+    if (h >= H) return;
+    int tid = threadIdx.x;
+    float* hh = d_hc + (size_t) h * D;
+    const float* kh = d_kv + (size_t) h * D;
+    const float* wh = d_gate_w + (size_t) h * D;
+    const float* val = d_kv + (size_t) H * D;
+
+    __shared__ float sh_h[32], sh_k[32], sh_d[32];
+    float s_h = 0.0f, s_k = 0.0f, s_d = 0.0f;
+    for (int i = tid; i < D; i += blockDim.x) {
+        float hv = hh[i], kv = kh[i];
+        s_h += hv * hv;
+        s_k += kv * kv;
+        s_d += hv * wh[i] * kv;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        s_h += __shfl_down_sync(0xffffffffu, s_h, off);
+        s_k += __shfl_down_sync(0xffffffffu, s_k, off);
+        s_d += __shfl_down_sync(0xffffffffu, s_d, off);
+    }
+    if ((tid & 31) == 0) { sh_h[tid >> 5] = s_h; sh_k[tid >> 5] = s_k; sh_d[tid >> 5] = s_d; }
+    __syncthreads();
+    __shared__ float s_gate;
+    if (tid < 32) {
+        float vh = (tid < (blockDim.x >> 5)) ? sh_h[tid] : 0.0f;
+        float vk = (tid < (blockDim.x >> 5)) ? sh_k[tid] : 0.0f;
+        float vd = (tid < (blockDim.x >> 5)) ? sh_d[tid] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            vh += __shfl_down_sync(0xffffffffu, vh, off);
+            vk += __shfl_down_sync(0xffffffffu, vk, off);
+            vd += __shfl_down_sync(0xffffffffu, vd, off);
+        }
+        if (tid == 0) {
+            float rstd = rsqrtf(vh / (float) D + fmaxf(eps, 1e-12f)) * rsqrtf(vk / (float) D + fmaxf(eps, 1e-12f));
+            float dot = vd * rstd * rsqrtf((float) D);
+            float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+            float sd = (dot >= 0.0f) ? mag : -mag;
+            s_gate = 1.0f / (1.0f + expf(-sd));
+        }
+    }
+    __syncthreads();
+    float g = s_gate;
+    for (int i = tid; i < D; i += blockDim.x) hh[i] += g * val[i];
+}
+
 // ---------------------------------------------------------------------------
 // 4. F32 / BF16 / Q8_0 / Q5_K MatVec (1 warp per output row)
 // ---------------------------------------------------------------------------
@@ -487,6 +539,10 @@ void ds41_iq4_nl_dequant(const void* src, float* dst, int n, cudaStream_t st) {
 
 void ds41_axpy_f32(float* dst, const float* src, float w, int n, cudaStream_t st) {
     k_axpy_f32<<<(n + 255) / 256, 256, 0, st>>>(dst, src, w, n);
+}
+
+void ds41_engram_gate_add(float* d_hc, const float* d_kv, const float* d_gate_w, int H, int D, float eps, cudaStream_t st) {
+    k_engram_gate_add<<<H, 256, 0, st>>>(d_hc, d_kv, d_gate_w, H, D, eps);
 }
 
 void ds41_matvec(uint32_t qtype, const void* W, const float* x, float* y, int ne0, int ne1, cudaStream_t st) {

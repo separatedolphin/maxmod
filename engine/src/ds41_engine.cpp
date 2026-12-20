@@ -7,6 +7,7 @@
 #endif
 
 #include "../include/maxmod_ds41.h"
+#include "../include/ds41_tokenizer.h"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -36,6 +37,8 @@ void ds41_matvec(uint32_t qtype, const void* W, const float* x, float* y, int ne
 void ds41_quantize_q8k(const float* x, void* y_q8k, int n, cudaStream_t st);
 void ds41_hc_sinkhorn(float* d_mat, int n, int iters, float eps, cudaStream_t st);
 void ds41_axpy_f32(float* dst, const float* src, float w, int n, cudaStream_t st);
+void ds41_iq4_nl_dequant(const void* src, float* dst, int n, cudaStream_t st);
+void ds41_engram_gate_add(float* d_hc, const float* d_kv, const float* d_gate_w, int H, int D, float eps, cudaStream_t st);
 }
 
 // From maxmod_ds41_gpu.cu
@@ -240,6 +243,8 @@ struct LayerWeights {
     GpuTensor sh_gate, sh_up, sh_down;
     GpuTensor hc_attn_fn, hc_attn_base, hc_attn_scale;
     GpuTensor hc_ffn_fn, hc_ffn_base, hc_ffn_scale;
+    GpuTensor engram_kv, engram_gate;
+    int ple_idx = -1;
     const TensorInfo *exp_gate = nullptr, *exp_up = nullptr, *exp_down = nullptr;
     float* d_kv_cache = nullptr;
     int kv_len = 0;
@@ -268,6 +273,7 @@ int main(int argc, char** argv) {
     std::string model_dir  = (argc > 1) ? argv[1] : "/nvme2/ac_iq1m/IQ1_M";
     std::string mirror_dir = (argc > 2) ? argv[2] : "/home/ruti/ac_iq1m_nvme0";
     int n_gen = (argc > 3) ? atoi(argv[3]) : 8;
+    std::string prompt_text = (argc > 4) ? argv[4] : "";
     int cache_mb = getenv("MAXMOD_CACHE_MB") ? atoi(getenv("MAXMOD_CACHE_MB")) : 14336;
 
     GgufModelLoader loader;
@@ -311,6 +317,11 @@ int main(int argc, char** argv) {
         lw[l].hc_ffn_fn     = upload_tensor(loader, p + "hc_ffn_fn.weight");
         lw[l].hc_ffn_base   = upload_tensor(loader, p + "hc_ffn_base.weight");
         lw[l].hc_ffn_scale  = upload_tensor(loader, p + "hc_ffn_scale.weight");
+        lw[l].engram_kv     = upload_tensor(loader, p + "engram_kv.weight");
+        lw[l].engram_gate   = upload_tensor(loader, p + "engram_gate.weight");
+        for (size_t pi = 0; pi < cfg.ple_layers.size(); ++pi) {
+            if (cfg.ple_layers[pi] == l) lw[l].ple_idx = (int) pi;
+        }
         lw[l].exp_gate      = loader.find(p + "ffn_gate_exps.weight");
         lw[l].exp_up        = loader.find(p + "ffn_up_exps.weight");
         lw[l].exp_down      = loader.find(p + "ffn_down_exps.weight");
@@ -319,6 +330,26 @@ int main(int argc, char** argv) {
     GpuTensor out_norm = upload_tensor(loader, "output_norm.weight");
     GpuTensor out_head = upload_tensor(loader, "output.weight");
     const TensorInfo* tok_embd = loader.find("token_embd.weight");
+    const TensorInfo* engram_tbl = loader.find("per_layer_token_embd.weight");
+
+    BpeTokenizer tokenizer;
+    tokenizer.init(cfg.vocab_tokens, cfg.vocab_merges);
+    std::vector<int> prompt_ids;
+    if (!prompt_text.empty()) {
+        prompt_ids = tokenizer.encode(prompt_text, true, cfg.bos_token_id);
+        printf("[maxmod-ds41] Tokenizer loaded (%zu tokens, %zu merges) | prompt \"%s\" -> %zu ids\n",
+               cfg.vocab_tokens.size(), cfg.vocab_merges.size(), prompt_text.c_str(), prompt_ids.size());
+    } else {
+        prompt_ids.push_back(cfg.bos_token_id);
+    }
+    const int n_eng_cols = (cfg.ple_ngram - 1) * cfg.ple_heads; // 24
+    const int eng_in_dim = n_eng_cols * cfg.ple_dim;            // 6144
+    void* d_eng_raw = nullptr; float* d_eng_emb = nullptr; float* d_eng_kv = nullptr;
+    cudaMalloc(&d_eng_raw, (size_t) eng_in_dim / 32 * 18);
+    cudaMalloc(&d_eng_emb, (size_t) eng_in_dim * sizeof(float));
+    cudaMalloc(&d_eng_kv,  (size_t)(cfg.hc_count + 1) * cfg.n_embd * sizeof(float));
+    std::vector<uint8_t> h_eng_raw((size_t) eng_in_dim / 32 * 18);
+    std::vector<int> tok_history;
 
     size_t v_free = 0, v_tot = 0;
     cudaMemGetInfo(&v_free, &v_tot);
@@ -490,11 +521,17 @@ int main(int argc, char** argv) {
     };
 
     // 4. Autoregressive forward loop (zero llama.cpp!)
-    int tok_id = 0; // BOS token
+    int tok_id = prompt_ids[0];
+    int total_steps = (int) prompt_ids.size() + n_gen - 1;
     auto tg0 = std::chrono::steady_clock::now();
-    printf("[maxmod-ds41] Running %d standalone forward steps (40 layers, all 6 routed experts + shared expert)...\n", n_gen);
-    for (int pos = 0; pos < n_gen; ++pos) {
+    std::string generated_text;
+    printf("[maxmod-ds41] Running %d steps (%zu prompt + %d gen, 40 layers, Engram=%s, all 6 routed experts)...\n",
+           total_steps, prompt_ids.size(), n_gen, (engram_tbl && !cfg.engram_token_map.empty()) ? "ON" : "OFF");
+    for (int pos = 0; pos < total_steps; ++pos) {
+        if (pos < (int) prompt_ids.size()) tok_id = prompt_ids[pos];
+        tok_history.push_back(tok_id);
         auto step_t0 = std::chrono::steady_clock::now();
+        double ms_attn = 0.0, ms_moe = 0.0, ms_eng = 0.0;
         // Embed token (replicate across HC=4 streams)
         loader.read_row_buffered(*tok_embd, (uint64_t) tok_id, h_emb_q5k.data());
         dequant_q5_k_row(h_emb_q5k.data(), h_emb_f32.data(), D);
@@ -508,7 +545,40 @@ int main(int argc, char** argv) {
 
         for (int l = 0; l < cfg.n_layers; ++l) {
             auto& L = lw[l];
+            // --- Engram / PLE lookup on ple.layers ([1, 14]) ---
+            if (L.ple_idx >= 0 && L.engram_kv.ptr && L.engram_gate.ptr && engram_tbl && !cfg.engram_token_map.empty()) {
+                auto et0 = std::chrono::steady_clock::now();
+                int li = L.ple_idx;
+                uint64_t toks[8] = {0};
+                for (int sh = 0; sh < cfg.ple_ngram && sh < 8; ++sh) {
+                    int src_id = (pos >= sh) ? tok_history[pos - sh] : cfg.engram_pad_id;
+                    int mapped = (src_id >= 0 && src_id < (int) cfg.engram_token_map.size()) ? cfg.engram_token_map[src_id] : cfg.engram_pad_id;
+                    toks[sh] = (pos >= sh) ? (uint64_t)(uint32_t) mapped : (uint64_t)(uint32_t) cfg.engram_pad_id;
+                }
+                int mult_base = li * cfg.ple_ngram;
+                uint64_t rolling = (mult_base < (int) cfg.ple_multipliers.size()) ? (toks[0] * (uint64_t) cfg.ple_multipliers[mult_base]) : toks[0];
+                const size_t row_b = (size_t)(cfg.ple_dim / 32) * 18ULL;
+                for (int ng = 1; ng < cfg.ple_ngram; ++ng) {
+                    uint64_t mult = (mult_base + ng < (int) cfg.ple_multipliers.size()) ? (uint64_t) cfg.ple_multipliers[mult_base + ng] : 1ULL;
+                    rolling ^= (toks[ng] * mult);
+                    for (int hh = 0; hh < cfg.ple_heads; ++hh) {
+                        int col = (ng - 1) * cfg.ple_heads + hh;
+                        int gcol = li * n_eng_cols + col;
+                        if (gcol < (int) cfg.ple_head_offsets.size() && gcol < (int) cfg.ple_head_vocabs.size()) {
+                            uint64_t hid = (rolling % cfg.ple_head_vocabs[gcol]) + cfg.ple_head_offsets[gcol];
+                            loader.read_row_buffered(*engram_tbl, hid, h_eng_raw.data() + (size_t) col * row_b);
+                        }
+                    }
+                }
+                cudaMemcpyAsync(d_eng_raw, h_eng_raw.data(), h_eng_raw.size(), cudaMemcpyHostToDevice, st);
+                ds41_iq4_nl_dequant(d_eng_raw, d_eng_emb, eng_in_dim, st);
+                ds41_matvec(L.engram_kv.type, L.engram_kv.ptr, d_eng_emb, d_eng_kv, L.engram_kv.ne0, L.engram_kv.ne1, st);
+                ds41_engram_gate_add(d_hc, d_eng_kv, (const float*) L.engram_gate.ptr, HC, D, cfg.rms_eps, st);
+                cudaStreamSynchronize(st);
+                ms_eng += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - et0).count();
+            }
             // --- Attention sub-block ---
+            auto at0 = std::chrono::steady_clock::now();
             cudaMemcpyAsync(d_hc_res, d_hc, HCD * sizeof(float), cudaMemcpyDeviceToDevice, st);
             ds41_hc_pre(d_hc, d_pre, d_x, HC, D, st);
             compute_hc_mix(L, true);
@@ -529,8 +599,10 @@ int main(int argc, char** argv) {
             ds41_wo_a_group(L.wo_a.ptr, d_ao, d_ar, cfg.o_groups, QDIM / cfg.o_groups, cfg.o_lora_rank, st);
             ds41_matvec(L.wo_b.type, L.wo_b.ptr, d_ar, d_ao_proj, L.wo_b.ne0, L.wo_b.ne1, st);
             ds41_hc_post(d_ao_proj, d_hc_res, d_post, d_comb, d_hc, HC, D, st);
+            ms_attn += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - at0).count();
 
             // --- FFN / MoE sub-block ---
+            auto mt0 = std::chrono::steady_clock::now();
             cudaMemcpyAsync(d_hc_res, d_hc, HCD * sizeof(float), cudaMemcpyDeviceToDevice, st);
             ds41_hc_pre(d_hc, d_pre, d_x, HC, D, st);
             compute_hc_mix(L, false);
@@ -603,6 +675,7 @@ int main(int argc, char** argv) {
                 ds41_axpy_f32(d_moe_sum, d_sh_o, ea_w[s], D, st);
             }
             ds41_hc_post(d_moe_sum, d_hc_res, d_post, d_comb, d_hc, HC, D, st);
+            ms_moe += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mt0).count();
         }
 
         // Final norm + LM head + greedy argmax
@@ -615,14 +688,17 @@ int main(int argc, char** argv) {
         int best_id = 0; float best_v = h_logits[0];
         for (int v = 1; v < cfg.n_vocab; ++v) if (h_logits[v] > best_v) { best_v = h_logits[v]; best_id = v; }
         double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_t0).count();
-        printf("[step %2d] in_tok=%6d -> out_tok=%6d (logit=%.3f) | %.1f ms (%.2f tok/s) | cache_hit=%.1f%%\n",
-               pos, tok_id, best_id, best_v, step_ms, 1000.0 / (step_ms + 1e-6),
+        std::string piece = tokenizer.decode_token(best_id);
+        if (pos + 1 >= (int) prompt_ids.size()) generated_text += piece;
+        printf("[step %2d] in=%6d -> out=%6d %12s (logit=%.2f) | %.1f ms (attn=%.0f moe=%.0f eng=%.0f) | hit=%.1f%%\n",
+               pos, tok_id, best_id, piece.c_str(), best_v, step_ms, ms_attn, ms_moe, ms_eng,
                100.0 * (double) cache.hits / (double)(cache.hits + cache.misses + 1));
-        tok_id = best_id;
+        if (pos + 1 >= (int) prompt_ids.size()) tok_id = best_id;
     }
 
     double tot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
-    printf("[maxmod-ds41] DONE: %d tokens in %.2fs (%.2f tok/s, ZERO llama.cpp!)\n", n_gen, tot_s, n_gen / (tot_s + 1e-9));
+    printf("[maxmod-ds41] Output: \"%s\"\n", generated_text.c_str());
+    printf("[maxmod-ds41] DONE: %d steps in %.2fs (%.2f tok/s, ZERO llama.cpp!)\n", total_steps, tot_s, total_steps / (tot_s + 1e-9));
     pthread_mutex_lock(&pool_mtx);
     pool_stop = true;
     pthread_cond_broadcast(&pool_cv);

@@ -65,6 +65,10 @@ struct ModelConfig {
     std::vector<uint64_t> ple_head_offsets;
     std::vector<uint64_t> ple_head_vocabs;
     std::vector<int32_t> engram_token_map;
+    int bos_token_id = 0;
+    int eos_token_id = 1;
+    std::vector<std::string> vocab_tokens;
+    std::vector<std::string> vocab_merges;
 };
 
 struct TensorInfo {

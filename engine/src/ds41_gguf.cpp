@@ -83,9 +83,21 @@ static void parse_kv(FILE* f, ModelConfig& cfg, uint64_t& align) {
     if (k == "deepseek41.ple.ngram_size" && vt == 4) { cfg.ple_ngram = (int) ru32(f); return; }
     if (k == "deepseek41.ple.heads_per_ngram" && vt == 4) { cfg.ple_heads = (int) ru32(f); return; }
     if (k == "deepseek41.engram.pad_token_id" && vt == 4) { cfg.engram_pad_id = (int) ru32(f); return; }
+    if (k == "tokenizer.ggml.bos_token_id" && vt == 4) { cfg.bos_token_id = (int) ru32(f); return; }
+    if (k == "tokenizer.ggml.eos_token_id" && vt == 4) { cfg.eos_token_id = (int) ru32(f); return; }
     if (vt == 9) {
         uint32_t at = ru32(f);
         uint64_t ln = ru64(f);
+        if (k == "tokenizer.ggml.tokens" && at == 8) {
+            cfg.vocab_tokens.resize(ln);
+            for (uint64_t i = 0; i < ln; ++i) cfg.vocab_tokens[i] = rstr(f);
+            return;
+        }
+        if (k == "tokenizer.ggml.merges" && at == 8) {
+            cfg.vocab_merges.resize(ln);
+            for (uint64_t i = 0; i < ln; ++i) cfg.vocab_merges[i] = rstr(f);
+            return;
+        }
         if (k == "deepseek41.attention.kv_source_layers" && at == 5) {
             cfg.kv_source_layers.resize(ln);
             for (uint64_t i = 0; i < ln; ++i) cfg.kv_source_layers[i] = ri32(f);
