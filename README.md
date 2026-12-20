@@ -1,12 +1,12 @@
 # MaxMod
 
-**Run 35B–748B Mixture-of-Experts LLMs at up to 88 tok/s (35B–55B) and 6.22 tok/s (748B) on consumer hardware.**
+**Run 35B–748B Mixture-of-Experts LLMs completely standalone on consumer hardware — up to 88 tok/s (35B–55B) and 3.18 tok/s peak / 2.42 tok/s avg (748B) inside a single RTX 3060 12 GB.**
 
-MaxMod is an experimental inference engine and research suite exploring **tiered VRAM · DDR4 RAM · Dual-NVMe execution** for sparse MoE models: **`Qwen3.6-35B-A3B`**, **`Qwen4-35B-A3B` (55B total w/ PLE)**, and **`DeepSeek-V4.1-Flash-1214` (748B, 215–217 GiB)**.
+MaxMod is a standalone C++/CUDA inference engine and research suite exploring **tiered VRAM · DDR4 RAM · Dual-NVMe execution** for sparse MoE models: **`Qwen3.6-35B-A3B`**, **`Qwen4-35B-A3B` (55B total w/ PLE)**, and **`DeepSeek-V4.1-Flash-1214` (748B, 215.6 GiB)**.
 
 On a single **RTX 3060 12 GB** (`sm_86`) + Ryzen 9 3900X + 32 GB DDR4 + 2× Samsung 980 PRO 1 TB:
 - **Qwen3.6-35B:** Matches `llama.cpp UD-Q4_K_XL` identically on HumanEval (**95.0%**) and GSM8K (**65.0%**) at **1.90× / 1.77× higher throughput** (**81.0 / 75.6 tok/s** vs. 42.7 tok/s), and scales down to **2.89 GiB system RAM** (**46.8 tok/s**).
-- **DeepSeek-V4.1-Flash-1214 (748B):** Streams **100% losslessly** (exact all 6 active experts) at **`6.22 tok/s`** (`llama-bench tg64`, AtomicChat `IQ1_M`) and **`5.4 tok/s`** (`llama-cli` + DSpark speculative decoding, Unsloth `UD-IQ1_S`) — up **`~8.1×`** from the `0.77 tok/s` baseline. See **[`deepseek_v41/`](deepseek_v41/README.md)**.
+- **DeepSeek-V4.1-Flash-1214 (748B, standalone `maxmod_ds41`):** Runs **zero-`llama.cpp`** with **all 6 routed experts + shared expert + Engram (`ple.layers=[1, 14]`) + BPE tokenizer** at **`2.42 tok/s` avg / `3.18 tok/s` peak warm step** (`68.7%` cache hit, `4.00 GiB` VRAM free, `52.2 ms` shard load). See **[`deepseek_v41/`](deepseek_v41/README.md)**.
 
 ---
 
@@ -23,8 +23,7 @@ On a single **RTX 3060 12 GB** (`sm_86`) + Ryzen 9 3900X + 32 GB DDR4 + 2× Sams
 | **MaxMod v14 `P3_ZeroDDR4_NVMe`** | Qwen3.6-35B | 4.74 | **2.89** | **46.8** warm | **0.65 s load** · HE **95.0%** @ 46.3 tok/s |
 | **`maxmod_fast.cu` (top-3, k=4)** | Qwen3.6-35B | **2.81** | — | **84.3** | Dual-NVMe streaming · 0.11 ms NVMe wait |
 | **`maxmod_qwen4.cu` (top-3, k=4)** | Qwen4-55B | **3.01** | — | **60.5** | WT2 PPL **5.06** w/ PLE (vs. 16.79 w/o PLE) |
-| **`deepseek_v41` + AtomicChat `IQ1_M`** | **DS-V4.1-Flash (748B)** | ~9–10 | **16.0** cache | **`6.22`** `tg64` | **8.1× vs. 0.77 baseline** · Lossless all 6 experts |
-| **`deepseek_v41` + DSpark `n-max=3`** | **DS-V4.1-Flash (748B)** | ~9–10 | **10.0** cache | **`5.4`** `cli` | Lossless speculative decode · Unsloth `UD-IQ1_S` |
+| **`maxmod_ds41` (standalone, `16 GiB`)** | **DS-V4.1-Flash (748B)** | **7.63** | **16.0** cache | **`2.42` avg / `3.18` peak** | Zero `llama.cpp` · AtomicChat `IQ1_M` · Engram ON · `68.7%` hit |
 | `llama.cpp UD-Q4_K_XL` (baseline) | Qwen3.6-35B | — | — | 42.7 / 42.7 | 6V PPL 7.5267 · HE 95.0% · GSM8K 65.0% |
 
 Full vector figures are in **[`docs/figures/`](docs/figures/)**.
