@@ -1,6 +1,6 @@
 # MaxMod
 
-**Run massive Mixture-of-Experts LLMs on a single consumer GPU — completely standalone, no `llama.cpp` required.**
+**Experiments in running LLMs on a single consumer GPU.**
 
 On one **RTX 3060 (12 GB)** + **32 GB DDR4** + **2× NVMe SSDs**:
 
@@ -36,15 +36,13 @@ Instead of squeezing an entire model into GPU memory, MaxMod splits it across th
 | **`maxmod_qwen4.cu`** | Qwen4-55B | `3.01 GiB` | — | **60.5 tok/s** | WT2 PPL `5.06` w/ PLE |
 | `llama.cpp UD-Q4_K_XL` *(baseline)* | Qwen3.6-35B | — | — | `42.7 tok/s` | HE `95.0%` · GSM8K `65.0%` |
 
-### DeepSeek-V4.1-Flash-1214 (748B — Standalone `maxmod_ds41`)
-
-Zero `llama.cpp`. Includes all 40 layers, Hyper-Connections, MLA sliding-window attention, Engram (`ple.layers=[1, 14]`), BPE tokenizer, shared expert, and all 6 active routed experts.
+### DeepSeek-V4.1-Flash-1214
 
 | Optimization Stage (`AtomicChat IQ1_M`) | Avg Speed | Warm Steady-State | Cache Hit |
 |---|---:|---:|---:|
 | Initial standalone (serial `O_DIRECT`, `12 GiB`) | `1.40 tok/s` | `2.11 tok/s` | `42.5%` |
 | + 6-worker parallel `O_DIRECT` + batched `down` (`16 GiB`) | `2.42 tok/s` | `3.18 tok/s` | `68.7%` |
-| **+ Coalesced `Q5_K`/`Q8_0` + fused GPU HC + zero-`memmove`** | **`4.75 tok/s`** | **`6.06–6.10 tok/s`** | **`70.9%`** |
+| **+ Coalesced `Q5_K`/`Q8_0` + fused GPU HC + zero-memmove** | **`4.75 tok/s`** | **`6.06–6.10 tok/s`** | **`70.9%`** |
 
 Full details and build steps: **[`deepseek_v41/README.md`](deepseek_v41/README.md)**.
 
@@ -83,5 +81,3 @@ maxmod/
 ├── deepseek_v41/     # DeepSeek-V4.1-Flash MoE dp4a kernels & quant survey tools
 └── docs/             # Figures
 ```
-
-*Requires Linux, CUDA 12.x, and AVX2 CPU. Model weights are not included.*
