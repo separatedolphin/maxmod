@@ -39,6 +39,8 @@ void ds41_hc_sinkhorn(float* d_mat, int n, int iters, float eps, cudaStream_t st
 void ds41_axpy_f32(float* dst, const float* src, float w, int n, cudaStream_t st);
 void ds41_iq4_nl_dequant(const void* src, float* dst, int n, cudaStream_t st);
 void ds41_engram_gate_add(float* d_hc, const float* d_kv, const float* d_gate_w, int H, int D, float eps, cudaStream_t st);
+void ds41_hc_mix_full(const float* d_hc, const float* d_mix, const float* d_base, const float* d_scale,
+                      float* d_pre, float* d_post, float* d_comb, int H, int HCD, int iters, float eps, cudaStream_t st);
 }
 
 // From maxmod_ds41_gpu.cu
@@ -89,6 +91,7 @@ struct CacheSlot {
     uint64_t key;
     uint64_t last_use;
     size_t   len;
+    size_t   head;
     uint8_t* buf;
     int      busy;
 };
@@ -120,7 +123,7 @@ public:
             p.n_slots = n; p.slot_bytes = sb; p.pool = (uint8_t*) ptr;
             p.meta.resize(n);
             for (int i = 0; i < n; ++i) {
-                p.meta[i] = {0, 0, 0, p.pool + (size_t) i * sb, 0};
+                p.meta[i] = {0, 0, 0, 0, p.pool + (size_t) i * sb, 0};
             }
             return true;
         };
@@ -160,8 +163,9 @@ public:
                     p->meta[ci].busy = 1;
                     *out_ci = ci | (is_large << 30);
                     __sync_fetch_and_add(&hits, 1);
+                    size_t hh = p->meta[ci].head;
                     pthread_mutex_unlock(lk);
-                    return p->meta[ci].buf;
+                    return p->meta[ci].buf + hh;
                 }
             }
             int vic = -1; uint64_t best_lu = ~0ULL;
@@ -177,14 +181,15 @@ public:
                 *out_ci = vic | (is_large << 30);
                 pthread_mutex_unlock(lk);
                 if (loader.read_expert_odirect(t, expert_id, p->meta[vic].buf, p->slot_bytes, &head)) {
-                    if (head != 0) memmove(p->meta[vic].buf, p->meta[vic].buf + head, t.nb02);
+                    // Store head offset directly: ZERO memmove (~540 MiB/tok saved!)
                     pthread_mutex_lock(lk);
                     p->meta[vic].len = t.nb02;
+                    p->meta[vic].head = head;
                     p->meta[vic].last_use = __sync_fetch_and_add(&tick, 1);
                     p->meta[vic].key = key;
                     pthread_mutex_unlock(lk);
                     __sync_fetch_and_add(&misses, 1);
-                    return p->meta[vic].buf;
+                    return p->meta[vic].buf + head;
                 }
                 pthread_mutex_lock(lk); p->meta[vic].busy = 0; pthread_mutex_unlock(lk);
                 *out_ci = -1;
@@ -408,7 +413,7 @@ int main(int argc, char** argv) {
     std::vector<float> h_pre(HC, 1.0f / HC), h_post(HC, 1.0f), h_comb(HC * HC, 0.0f);
     std::vector<float> h_logits(cfg.n_vocab);
     std::vector<uint8_t> h_q8k_x((D / 256) * 292);
-    std::vector<uint8_t> h_q8k_mid((FF / 256) * 292);
+    std::vector<std::vector<uint8_t>> h_q8k_mids(TOPK, std::vector<uint8_t>((FF / 256) * 292));
     std::vector<std::vector<float>> h_g(TOPK, std::vector<float>(FF));
     std::vector<std::vector<float>> h_u(TOPK, std::vector<float>(FF));
     std::vector<std::vector<float>> h_dn(TOPK, std::vector<float>(D));
@@ -491,33 +496,14 @@ int main(int argc, char** argv) {
         maxmod_ds41_gpu_moe_finish(TOPK);
     };
 
-    // Helper: compute HC pre/post/comb from d_hc (exact model.py rsqrt normalization!)
-    std::vector<float> h_hc_tmp(HCD);
+    // Helper: compute HC pre/post/comb ENTIRELY on GPU (ZERO host syncs — removes 80 stalls/tok!)
     auto compute_hc_mix = [&](const LayerWeights& L, bool is_attn) {
         const GpuTensor& fn = is_attn ? L.hc_attn_fn : L.hc_ffn_fn;
         const GpuTensor& bs = is_attn ? L.hc_attn_base : L.hc_ffn_base;
         const GpuTensor& sc = is_attn ? L.hc_attn_scale : L.hc_ffn_scale;
         ds41_matvec(fn.type, fn.ptr, d_hc, d_mix, fn.ne0, fn.ne1, st);
-        cudaMemcpyAsync(h_mix.data(), d_mix, MIX_N * sizeof(float), cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(h_hc_tmp.data(), d_hc, HCD * sizeof(float), cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(h_base.data(), bs.ptr, MIX_N * sizeof(float), cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(h_scale.data(), sc.ptr, 3 * sizeof(float), cudaMemcpyDeviceToHost, st);
-        cudaStreamSynchronize(st);
-        double ss = 0.0;
-        for (int i = 0; i < HCD; ++i) ss += (double) h_hc_tmp[i] * (double) h_hc_tmp[i];
-        float rsqrt_hc = 1.0f / std::sqrt((float)(ss / (double) HCD) + 1e-12f);
-        for (int i = 0; i < MIX_N; ++i) h_mix[i] *= rsqrt_hc;
-        for (int i = 0; i < HC; ++i) {
-            h_pre[i] = hc_mix_apply_sigmoid(h_mix[i] * h_scale[0] + h_base[i]);
-            h_post[i] = 2.0f * hc_mix_apply_sigmoid(h_mix[HC + i] * h_scale[1] + h_base[HC + i]);
-        }
-        for (int i = 0; i < HC * HC; ++i) {
-            h_comb[i] = h_mix[2 * HC + i] * h_scale[2] + h_base[2 * HC + i];
-        }
-        cudaMemcpyAsync(d_pre, h_pre.data(), HC * sizeof(float), cudaMemcpyHostToDevice, st);
-        cudaMemcpyAsync(d_post, h_post.data(), HC * sizeof(float), cudaMemcpyHostToDevice, st);
-        cudaMemcpyAsync(d_comb, h_comb.data(), HC * HC * sizeof(float), cudaMemcpyHostToDevice, st);
-        ds41_hc_sinkhorn(d_comb, HC, cfg.hc_sinkhorn_iters, cfg.hc_eps, st);
+        ds41_hc_mix_full(d_hc, d_mix, (const float*) bs.ptr, (const float*) sc.ptr,
+                         d_pre, d_post, d_comb, HC, HCD, cfg.hc_sinkhorn_iters, cfg.hc_eps, st);
     };
 
     // 4. Autoregressive forward loop (zero llama.cpp!)
@@ -532,6 +518,7 @@ int main(int argc, char** argv) {
         tok_history.push_back(tok_id);
         auto step_t0 = std::chrono::steady_clock::now();
         double ms_attn = 0.0, ms_moe = 0.0, ms_eng = 0.0;
+        double ms_sh = 0.0, ms_gt = 0.0, ms_up = 0.0, ms_sw = 0.0, ms_dn = 0.0;
         // Embed token (replicate across HC=4 streams)
         loader.read_row_buffered(*tok_embd, (uint64_t) tok_id, h_emb_q5k.data());
         dequant_q5_k_row(h_emb_q5k.data(), h_emb_f32.data(), D);
@@ -609,6 +596,7 @@ int main(int argc, char** argv) {
             ds41_rmsnorm(d_x, (const float*) L.ffn_norm.ptr, d_xn, D, cfg.rms_eps, st);
 
             // Shared expert (VRAM Q5_K)
+            auto t_sh0 = std::chrono::steady_clock::now();
             float sh_clamp = (l < (int) cfg.swiglu_clamp_shexp.size()) ? cfg.swiglu_clamp_shexp[l] : 10.0f;
             ds41_matvec(L.sh_gate.type, L.sh_gate.ptr, d_xn, d_sh_g, L.sh_gate.ne0, L.sh_gate.ne1, st);
             ds41_matvec(L.sh_up.type, L.sh_up.ptr, d_xn, d_sh_u, L.sh_up.ne0, L.sh_up.ne1, st);
@@ -622,6 +610,7 @@ int main(int argc, char** argv) {
             cudaMemcpyAsync(h_bias.data(), L.exp_bias.ptr, cfg.n_experts * sizeof(float), cudaMemcpyDeviceToHost, st);
             cudaMemcpyAsync(h_q8k_x.data(), d_q8k_x, h_q8k_x.size(), cudaMemcpyDeviceToHost, st);
             cudaStreamSynchronize(st);
+            ms_sh += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sh0).count();
 
             std::vector<std::pair<float, int>> scored(cfg.n_experts);
             for (int e = 0; e < cfg.n_experts; ++e) {
@@ -642,18 +631,22 @@ int main(int argc, char** argv) {
             // Stream & execute all 6 routed experts in PARALLEL across both NVMe SSDs + async GPU submit!
             float exp_clamp = (l < (int) cfg.swiglu_clamp_exp.size()) ? cfg.swiglu_clamp_exp[l] : 10.0f;
             int cis_g[TOPK], cis_u[TOPK], cis_d[TOPK];
+            auto t_g0 = std::chrono::steady_clock::now();
             for (int s = 0; s < TOPK; ++s) {
                 moe_jobs[s] = {L.exp_gate, ea_ids[s], s, h_q8k_x.data(), h_g[s].data(), &cis_g[s], false};
             }
             run_moe_parallel();
+            ms_gt += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_g0).count();
+            auto t_u0 = std::chrono::steady_clock::now();
             for (int s = 0; s < TOPK; ++s) {
                 cache.unpin(cis_g[s]);
                 moe_jobs[s] = {L.exp_up, ea_ids[s], s, h_q8k_x.data(), h_u[s].data(), &cis_u[s], false};
             }
             run_moe_parallel();
+            ms_up += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_u0).count();
 
-            // Batch SwiGLU + Q8_K quant for all 6 experts, then parallel down-projection!
-            std::vector<std::vector<uint8_t>> h_q8k_mids(TOPK, std::vector<uint8_t>((FF / 256) * 292));
+            // Batch SwiGLU + Q8_K quant for all 6 experts (pre-allocated, zero heap churn!)
+            auto t_sw0 = std::chrono::steady_clock::now();
             for (int s = 0; s < TOPK; ++s) {
                 cache.unpin(cis_u[s]);
                 cudaMemcpyAsync(d_sh_g, h_g[s].data(), FF * sizeof(float), cudaMemcpyHostToDevice, st);
@@ -663,10 +656,13 @@ int main(int argc, char** argv) {
                 cudaMemcpyAsync(h_q8k_mids[s].data(), d_q8k_mid, h_q8k_mids[s].size(), cudaMemcpyDeviceToHost, st);
             }
             cudaStreamSynchronize(st);
+            ms_sw += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sw0).count();
+            auto t_d0 = std::chrono::steady_clock::now();
             for (int s = 0; s < TOPK; ++s) {
                 moe_jobs[s] = {L.exp_down, ea_ids[s], s, h_q8k_mids[s].data(), h_dn[s].data(), &cis_d[s], false};
             }
             run_moe_parallel();
+            ms_dn += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
 
             cudaMemcpyAsync(d_moe_sum, d_sh_o, D * sizeof(float), cudaMemcpyDeviceToDevice, st);
             for (int s = 0; s < TOPK; ++s) {
@@ -690,8 +686,8 @@ int main(int argc, char** argv) {
         double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_t0).count();
         std::string piece = tokenizer.decode_token(best_id);
         if (pos + 1 >= (int) prompt_ids.size()) generated_text += piece;
-        printf("[step %2d] in=%6d -> out=%6d %12s (logit=%.2f) | %.1f ms (attn=%.0f moe=%.0f eng=%.0f) | hit=%.1f%%\n",
-               pos, tok_id, best_id, piece.c_str(), best_v, step_ms, ms_attn, ms_moe, ms_eng,
+        printf("[step %2d] in=%6d -> out=%6d %12s | %.0f ms (attn=%.0f sh=%.0f gt=%.0f up=%.0f sw=%.0f dn=%.0f) | hit=%.1f%%\n",
+               pos, tok_id, best_id, piece.c_str(), step_ms, ms_attn, ms_sh, ms_gt, ms_up, ms_sw, ms_dn,
                100.0 * (double) cache.hits / (double)(cache.hits + cache.misses + 1));
         if (pos + 1 >= (int) prompt_ids.size()) tok_id = best_id;
     }

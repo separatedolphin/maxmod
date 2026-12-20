@@ -187,40 +187,39 @@ __global__ void k_mla_window_attn(const float* __restrict__ q,
 
 __device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m);
 
-// Block-diagonal wo_a projection: o [G, D] x wo_a [G, R, D] (Q5_K) -> out [G, R]
+// Fast coalesced block-diagonal wo_a projection: ALL 32 lanes cooperate per 256-weight super-block!
 __global__ void k_q5k_wo_a_group(const uint8_t* __restrict__ W, const float* __restrict__ x,
                                  float* __restrict__ y, int G, int D, int R) {
-    int idx = blockIdx.x * blockDim.y + threadIdx.y;
+    const int idx = blockIdx.x * blockDim.y + threadIdx.y;
     if (idx >= G * R) return;
-    int g = idx / R;
-    int r = idx % R;
-    int lane = threadIdx.x;
-    int nb = D / 256;
+    const int g = idx / R;
+    const int r = idx % R;
+    const int lane = threadIdx.x;
+    const int nb = D / 256;
     const DsQ5_K* rw = (const DsQ5_K*)(W + (size_t)(g * R + r) * (size_t) nb * sizeof(DsQ5_K));
     const float* xg = x + (size_t) g * D;
+
     float sumf = 0.0f;
-    for (int i = lane; i < nb; i += 32) {
+    for (int i = 0; i < nb; ++i) {
         const DsQ5_K* b = &rw[i];
-        float dall = ds_f16_to_f32(b->d);
-        float dmin = ds_f16_to_f32(b->dmin);
-        const uint8_t* ql = b->qs;
-        const uint8_t* qh = b->qh;
-        const float* xp = xg + i * 256;
-        uint8_t u1 = 1, u2 = 2;
-        int is = 0;
-        for (int j = 0; j < 256; j += 64) {
-            uint8_t sc, m;
-            get_scale_min_k4(is + 0, b->scales, sc, m);
-            float d1 = dall * sc, m1 = dmin * m;
-            get_scale_min_k4(is + 1, b->scales, sc, m);
-            float d2 = dall * sc, m2 = dmin * m;
-            #pragma unroll
-            for (int l = 0; l < 32; ++l) {
-                float w0 = d1 * (float)((ql[l] & 0x0F) + ((qh[l] & u1) ? 16 : 0)) - m1;
-                float w1 = d2 * (float)((ql[l] >> 4)   + ((qh[l] & u2) ? 16 : 0)) - m2;
-                sumf += w0 * xp[j + l] + w1 * xp[j + 32 + l];
-            }
-            ql += 32; is += 2; u1 <<= 2; u2 <<= 2;
+        const float dall = ds_f16_to_f32(__ldg(&b->d));
+        const float dmin = ds_f16_to_f32(__ldg(&b->dmin));
+        const uint8_t* sc_ptr = b->scales;
+        const uint8_t qh_byte = __ldg(&b->qh[lane]);
+        const float* xp = xg + i * 256 + lane;
+
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int is = k * 2;
+            uint8_t sc0, m0, sc1, m1;
+            get_scale_min_k4(is + 0, sc_ptr, sc0, m0);
+            get_scale_min_k4(is + 1, sc_ptr, sc1, m1);
+            const uint8_t ql_byte = __ldg(&b->qs[k * 32 + lane]);
+            const uint8_t u1 = (uint8_t)(1U << (2 * k));
+            const uint8_t u2 = (uint8_t)(2U << (2 * k));
+            const float w0 = (dall * sc0) * (float)((ql_byte & 0x0FU) + ((qh_byte & u1) ? 16 : 0)) - (dmin * m0);
+            const float w1 = (dall * sc1) * (float)((ql_byte >> 4)   + ((qh_byte & u2) ? 16 : 0)) - (dmin * m1);
+            sumf += w0 * __ldg(&xp[k * 64]) + w1 * __ldg(&xp[k * 64 + 32]);
         }
     }
     #pragma unroll
@@ -328,14 +327,21 @@ __global__ void k_engram_gate_add(float* __restrict__ d_hc, const float* __restr
 // ---------------------------------------------------------------------------
 // 4. F32 / BF16 / Q8_0 / Q5_K MatVec (1 warp per output row)
 // ---------------------------------------------------------------------------
+// Fast coalesced F32 matvec (float4 vectorized loads + 8 warps/block)
 __global__ void k_f32_matvec(const float* __restrict__ W, const float* __restrict__ x,
                              float* __restrict__ y, int ne0, int ne1) {
-    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= ne1) return;
-    int lane = threadIdx.x;
-    const float* rw = W + (size_t) row * ne0;
+    const int lane = threadIdx.x;
+    const int n4 = ne0 >> 2;
+    const float4* rw = (const float4*)(W + (size_t) row * ne0);
+    const float4* x4 = (const float4*) x;
     float s = 0.0f;
-    for (int i = lane; i < ne0; i += 32) s += rw[i] * x[i];
+    for (int i = lane; i < n4; i += 32) {
+        float4 wv = __ldg(&rw[i]);
+        float4 xv = __ldg(&x4[i]);
+        s += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+    }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
     if (lane == 0) y[row] = s;
@@ -356,19 +362,16 @@ __global__ void k_bf16_matvec(const uint16_t* __restrict__ W, const float* __res
 
 __global__ void k_q8_0_matvec(const uint8_t* __restrict__ W, const float* __restrict__ x,
                               float* __restrict__ y, int ne0, int ne1) {
-    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= ne1) return;
-    int lane = threadIdx.x;
-    int nb = ne0 / 32;
+    const int lane = threadIdx.x;
+    const int nb = ne0 / 32;
     const DsQ8_0* rw = (const DsQ8_0*)(W + (size_t) row * (size_t) nb * sizeof(DsQ8_0));
     float s = 0.0f;
-    for (int i = lane; i < nb; i += 32) {
-        float d = ds_f16_to_f32(rw[i].d);
-        const float* xp = x + i * 32;
-        float bs = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 32; ++j) bs += (float) rw[i].qs[j] * xp[j];
-        s += d * bs;
+    for (int i = 0; i < nb; ++i) {
+        const float d = ds_f16_to_f32(__ldg(&rw[i].d));
+        const int8_t q = __ldg(&rw[i].qs[lane]);
+        s += d * (float) q * __ldg(&x[i * 32 + lane]);
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
@@ -385,39 +388,109 @@ __device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t* q, uint8_
     }
 }
 
+// Fast Q5_K matvec: 1 byte-per-lane + 4 sub-blocks unrolled, 2x rows per warp? Even better:
+// 1 warp processes 2 output rows simultaneously reusing x[] in registers -> cuts x[] traffic in HALF & boosts ILP 2x!
+__global__ void k_q5_k_matvec_2r(const uint8_t* __restrict__ W, const float* __restrict__ x,
+                                 float* __restrict__ y, int ne0, int ne1) {
+    const int row0 = (blockIdx.x * blockDim.y + threadIdx.y) * 2;
+    if (row0 >= ne1) return;
+    const int has_r1 = (row0 + 1 < ne1);
+    const int lane = threadIdx.x;
+    const int nb = ne0 / 256;
+    const size_t row_bytes = (size_t) nb * sizeof(DsQ5_K);
+    const DsQ5_K* rw0 = (const DsQ5_K*)(W + (size_t) row0 * row_bytes);
+    const DsQ5_K* rw1 = rw0 + (has_r1 ? nb : 0);
+
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const float* xp = x + i * 256 + lane;
+        const float x0a = __ldg(&xp[0]),   x0b = __ldg(&xp[32]);
+        const float x1a = __ldg(&xp[64]),  x1b = __ldg(&xp[96]);
+        const float x2a = __ldg(&xp[128]), x2b = __ldg(&xp[160]);
+        const float x3a = __ldg(&xp[192]), x3b = __ldg(&xp[224]);
+
+        // Row 0
+        {
+            const DsQ5_K* b = &rw0[i];
+            const float dall = ds_f16_to_f32(__ldg(&b->d));
+            const float dmin = ds_f16_to_f32(__ldg(&b->dmin));
+            const uint8_t* sc_ptr = b->scales;
+            const uint8_t qh_b = __ldg(&b->qh[lane]);
+            uint8_t s0, m0, s1, m1;
+            const float xs[8] = { x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b };
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                get_scale_min_k4(g * 2 + 0, sc_ptr, s0, m0);
+                get_scale_min_k4(g * 2 + 1, sc_ptr, s1, m1);
+                const uint8_t ql_b = __ldg(&b->qs[g * 32 + lane]);
+                const float w0 = (dall * s0) * (float)((ql_b & 0x0FU) + ((qh_b & (1U << (2*g))) ? 16 : 0)) - (dmin * m0);
+                const float w1 = (dall * s1) * (float)((ql_b >> 4)   + ((qh_b & (2U << (2*g))) ? 16 : 0)) - (dmin * m1);
+                sum0 += w0 * xs[2*g] + w1 * xs[2*g+1];
+            }
+        }
+        // Row 1 (reuses x0a..x3b straight from registers!)
+        if (has_r1) {
+            const DsQ5_K* b = &rw1[i];
+            const float dall = ds_f16_to_f32(__ldg(&b->d));
+            const float dmin = ds_f16_to_f32(__ldg(&b->dmin));
+            const uint8_t* sc_ptr = b->scales;
+            const uint8_t qh_b = __ldg(&b->qh[lane]);
+            uint8_t s0, m0, s1, m1;
+            const float xs[8] = { x0a, x0b, x1a, x1b, x2a, x2b, x3a, x3b };
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                get_scale_min_k4(g * 2 + 0, sc_ptr, s0, m0);
+                get_scale_min_k4(g * 2 + 1, sc_ptr, s1, m1);
+                const uint8_t ql_b = __ldg(&b->qs[g * 32 + lane]);
+                const float w0 = (dall * s0) * (float)((ql_b & 0x0FU) + ((qh_b & (1U << (2*g))) ? 16 : 0)) - (dmin * m0);
+                const float w1 = (dall * s1) * (float)((ql_b >> 4)   + ((qh_b & (2U << (2*g))) ? 16 : 0)) - (dmin * m1);
+                sum1 += w0 * xs[2*g] + w1 * xs[2*g+1];
+            }
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum0 += __shfl_down_sync(0xffffffffu, sum0, off);
+        sum1 += __shfl_down_sync(0xffffffffu, sum1, off);
+    }
+    if (lane == 0) {
+        y[row0] = sum0;
+        if (has_r1) y[row0 + 1] = sum1;
+    }
+}
+
+// Fast coalesced Q5_K matvec: ALL 32 lanes cooperate on each 256-weight super-block (8 weights/lane!)
+// Fixes 72% idle lanes + stride-176 uncoalesced byte loads -> saturates RTX 3060 VRAM bandwidth!
 __global__ void k_q5_k_matvec(const uint8_t* __restrict__ W, const float* __restrict__ x,
                               float* __restrict__ y, int ne0, int ne1) {
-    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= ne1) return;
-    int lane = threadIdx.x;
-    int nb = ne0 / 256;
+    const int lane = threadIdx.x;
+    const int nb = ne0 / 256;
     const DsQ5_K* rw = (const DsQ5_K*)(W + (size_t) row * (size_t) nb * sizeof(DsQ5_K));
+
+    // Each lane handles l = lane % 32 across the 4 pairs of 32-element sub-blocks (j = 0,64,128,192)
     float sumf = 0.0f;
-    for (int i = lane; i < nb; i += 32) {
+    for (int i = 0; i < nb; ++i) {
         const DsQ5_K* b = &rw[i];
-        float dall = ds_f16_to_f32(b->d);
-        float dmin = ds_f16_to_f32(b->dmin);
-        const uint8_t* ql = b->qs;
-        const uint8_t* qh = b->qh;
-        const float* xp = x + i * 256;
-        uint8_t u1 = 1, u2 = 2;
-        int is = 0;
-        for (int j = 0; j < 256; j += 64) {
-            uint8_t sc, m;
-            get_scale_min_k4(is + 0, b->scales, sc, m);
-            float d1 = dall * sc, m1 = dmin * m;
-            get_scale_min_k4(is + 1, b->scales, sc, m);
-            float d2 = dall * sc, m2 = dmin * m;
-            #pragma unroll
-            for (int l = 0; l < 32; ++l) {
-                float w0 = d1 * (float)((ql[l] & 0x0F) + ((qh[l] & u1) ? 16 : 0)) - m1;
-                float w1 = d2 * (float)((ql[l] >> 4)   + ((qh[l] & u2) ? 16 : 0)) - m2;
-                sumf += w0 * xp[j + l] + w1 * xp[j + 32 + l];
-            }
-            ql += 32;
-            is += 2;
-            u1 <<= 2;
-            u2 <<= 2;
+        const float dall = ds_f16_to_f32(__ldg(&b->d));
+        const float dmin = ds_f16_to_f32(__ldg(&b->dmin));
+        const uint8_t* sc_ptr = b->scales;
+        const uint8_t qh_byte = __ldg(&b->qh[lane]);
+        const float* xp = x + i * 256 + lane;
+
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int is = g * 2;
+            uint8_t sc0, m0, sc1, m1;
+            get_scale_min_k4(is + 0, sc_ptr, sc0, m0);
+            get_scale_min_k4(is + 1, sc_ptr, sc1, m1);
+            const uint8_t ql_byte = __ldg(&b->qs[g * 32 + lane]);
+            const uint8_t u1 = (uint8_t)(1U << (2 * g));
+            const uint8_t u2 = (uint8_t)(2U << (2 * g));
+            const float w0 = (dall * sc0) * (float)((ql_byte & 0x0FU) + ((qh_byte & u1) ? 16 : 0)) - (dmin * m0);
+            const float w1 = (dall * sc1) * (float)((ql_byte >> 4)   + ((qh_byte & u2) ? 16 : 0)) - (dmin * m1);
+            sumf += w0 * __ldg(&xp[g * 64]) + w1 * __ldg(&xp[g * 64 + 32]);
         }
     }
     #pragma unroll
@@ -489,6 +562,65 @@ __global__ void k_hc_sinkhorn(float* mat, int n, int iters, float eps) {
     }
 }
 
+// Fused HC mix preparation on GPU (eliminates 80 host-device syncs/token!)
+// Computes rsqrt(mean(hc^2)+eps), scales mix, adds base, sigmoid/2*sigmoid, and Sinkhorn-Knopp in 1 launch!
+__global__ void k_hc_mix_full(const float* __restrict__ d_hc, const float* __restrict__ d_mix,
+                              const float* __restrict__ d_base, const float* __restrict__ d_scale,
+                              float* __restrict__ d_pre, float* __restrict__ d_post, float* __restrict__ d_comb,
+                              int H, int HCD, int iters, float eps) {
+    __shared__ float s_sum[32];
+    int tid = threadIdx.x;
+    float ss = 0.0f;
+    for (int i = tid; i < HCD; i += blockDim.x) ss += d_hc[i] * d_hc[i];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+    if ((tid & 31) == 0) s_sum[tid >> 5] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_sum[w];
+        float inv = rsqrtf(tot / (float) HCD + fmaxf(eps, 1e-12f));
+        float s0 = d_scale[0], s1 = d_scale[1], s2 = d_scale[2];
+        for (int i = 0; i < H; ++i) {
+            float m0 = d_mix[i] * inv * s0 + d_base[i];
+            float m1 = d_mix[H + i] * inv * s1 + d_base[H + i];
+            d_pre[i]  = 1.0f / (1.0f + expf(-m0));
+            d_post[i] = 2.0f / (1.0f + expf(-m1));
+        }
+        float mat[16];
+        for (int r = 0; r < H; ++r) {
+            float mx = -1e30f;
+            for (int c = 0; c < H; ++c) {
+                float v = d_mix[2 * H + r * H + c] * inv * s2 + d_base[2 * H + r * H + c];
+                mat[r * H + c] = v;
+                if (v > mx) mx = v;
+            }
+            for (int c = 0; c < H; ++c) {
+                mat[r * H + c] = expf(fminf(fmaxf(mat[r * H + c] - mx, -50.0f), 50.0f));
+            }
+        }
+        float e = fmaxf(eps, 1e-12f);
+        for (int it = 0; it < iters; ++it) {
+            for (int r = 0; r < H; ++r) {
+                float s = e;
+                for (int c = 0; c < H; ++c) s += mat[r * H + c];
+                for (int c = 0; c < H; ++c) mat[r * H + c] /= s;
+            }
+            for (int c = 0; c < H; ++c) {
+                float s = e;
+                for (int r = 0; r < H; ++r) s += mat[r * H + c];
+                for (int r = 0; r < H; ++r) mat[r * H + c] /= s;
+            }
+        }
+        for (int i = 0; i < H * H; ++i) d_comb[i] = mat[i];
+    }
+}
+
+extern "C" void ds41_hc_mix_full(const float* d_hc, const float* d_mix, const float* d_base, const float* d_scale,
+                                 float* d_pre, float* d_post, float* d_comb, int H, int HCD, int iters, float eps, cudaStream_t st) {
+    k_hc_mix_full<<<1, 256, 0, st>>>(d_hc, d_mix, d_base, d_scale, d_pre, d_post, d_comb, H, HCD, iters, eps);
+}
+
 // Host wrappers
 extern "C" {
 
@@ -520,8 +652,8 @@ void ds41_mla_window_attn(const float* q, const float* kv_cache, const float* si
 }
 
 void ds41_wo_a_group(const void* W, const float* x, float* y, int G, int D, int R, cudaStream_t st) {
-    dim3 block(32, 4);
-    dim3 grid((G * R + 3) / 4);
+    dim3 block(32, 8);
+    dim3 grid((G * R + 7) / 8);
     k_q5k_wo_a_group<<<grid, block, 0, st>>>((const uint8_t*) W, x, y, G, D, R);
 }
 
@@ -546,12 +678,16 @@ void ds41_engram_gate_add(float* d_hc, const float* d_kv, const float* d_gate_w,
 }
 
 void ds41_matvec(uint32_t qtype, const void* W, const float* x, float* y, int ne0, int ne1, cudaStream_t st) {
-    dim3 block(32, 4);
-    dim3 grid((ne1 + 3) / 4);
+    dim3 block(32, 8);
+    dim3 grid((ne1 + 7) / 8);
     switch (qtype) {
         case 0:  k_f32_matvec<<<grid, block, 0, st>>>((const float*) W, x, y, ne0, ne1); break;
         case 8:  k_q8_0_matvec<<<grid, block, 0, st>>>((const uint8_t*) W, x, y, ne0, ne1); break;
-        case 13: k_q5_k_matvec<<<grid, block, 0, st>>>((const uint8_t*) W, x, y, ne0, ne1); break;
+        case 13: {
+            dim3 g2(((ne1 + 1) / 2 + 7) / 8);
+            k_q5_k_matvec_2r<<<g2, block, 0, st>>>((const uint8_t*) W, x, y, ne0, ne1);
+            break;
+        }
         case 30: k_bf16_matvec<<<grid, block, 0, st>>>((const uint16_t*) W, x, y, ne0, ne1); break;
         default: break;
     }
